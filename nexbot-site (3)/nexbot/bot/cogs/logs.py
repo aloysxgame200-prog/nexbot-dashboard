@@ -7,6 +7,7 @@ ce qui permet d'indiquer QUI a fait l'action. Nexbot a besoin de la permission
 """
 from __future__ import annotations
 
+import io
 import logging
 
 import discord
@@ -34,6 +35,35 @@ def fmt_perms(names: list[str]) -> str:
     return ", ".join(("**" + n + "**" if n in DANGEROUS else n).replace("_", " ") for n in names) or "—"
 
 
+def overwrite_fields(before, after) -> list[tuple[str, str]]:
+    """Champs « Autorisées » / « Refusées » d'un log de permissions de salon (état après, ou avant si retirées)."""
+    state = after if getattr(after, "allow", None) is not None or getattr(after, "deny", None) is not None else before
+    fields = []
+    for attr, label in (("allow", "Autorisées"), ("deny", "Refusées")):
+        perms = getattr(state, attr, None)
+        names = [k for k, v in perms if v] if perms is not None else []
+        if names:
+            fields.append((label, fmt_perms(names)[:1000]))
+    return fields
+
+
+def bulk_transcript(messages: list, channel_name: str, total: int) -> str:
+    """Texte du fichier joint au log d'une suppression groupée (messages encore en mémoire uniquement)."""
+    lines = [f"Suppression groupée dans #{channel_name} — {total} message(s) supprimé(s)",
+             f"Contenu disponible pour {len(messages)} message(s) (les autres n'étaient plus en mémoire).", ""]
+    for m in sorted(messages, key=lambda m: m.created_at):
+        author = f"{m.author} ({m.author.id})" + (" [bot]" if getattr(m.author, "bot", False) else "")
+        lines.append(f"[{m.created_at:%Y-%m-%d %H:%M:%S} UTC] {author}")
+        if m.content:
+            lines.extend("    " + line for line in m.content.splitlines())
+        for a in m.attachments:
+            lines.append(f"    📎 {a.filename} {a.url}")
+        if getattr(m, "embeds", None) and not m.content:
+            lines.append("    (embed)")
+        lines.append("")
+    return "\n".join(lines)
+
+
 class Logs(commands.Cog):
     def __init__(self, bot: Nexbot) -> None:
         self.bot = bot
@@ -51,6 +81,10 @@ class Logs(commands.Cog):
         perms = channel.permissions_for(guild.me)
         if not (perms.send_messages and perms.embed_links):
             return False
+        if file is not None and not perms.attach_files:
+            # Sans « Joindre des fichiers », Discord refuserait tout le message : on envoie le log sans le fichier
+            file = None
+            embed.set_footer(text="Fichier non joint : il manque à Nexbot la permission « Joindre des fichiers » ici.")
         embed.color = discord.Color(utils.hex_to_int(getattr(conf, f"{category}_color", "#7C5CFF")))
         if embed.timestamp is None:
             embed.timestamp = utils.utcnow()
@@ -100,6 +134,33 @@ class Logs(commands.Cog):
             embed.add_field(name="Après", value=after.nick or "—")
             await self.send(after.guild, "members", embed)
 
+    # ------------------------------------------------------------------ salons vocaux
+    @staticmethod
+    def voice_change(before: discord.VoiceState, after: discord.VoiceState) -> tuple[str, str] | None:
+        """(titre, description) du log vocal, ou None si le salon n'a pas changé (micro coupé, stream…)."""
+        b, a = before.channel, after.channel
+        if b is not None and a is not None and b.id == a.id:
+            return None
+        if b is None and a is not None:
+            return "🔊 Connexion vocale", f"a rejoint {a.mention}"
+        if b is not None and a is None:
+            return "🔇 Déconnexion vocale", f"a quitté {b.mention}"
+        if b is not None and a is not None:
+            return "🔀 Changement de salon vocal", f"{b.mention} → {a.mention}"
+        return None
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState,
+                                    after: discord.VoiceState) -> None:
+        if member.bot:
+            return
+        change = self.voice_change(before, after)
+        if change is None:
+            return
+        title, what = change
+        embed = self._user_embed(title, member, f"{member.mention} {what}")
+        await self.send(member.guild, "voice", embed)
+
     # ------------------------------------------------------------------ messages
     async def _ignored(self, guild: discord.Guild, channel_id: int) -> bool:
         conf = await self.bot.conf(guild.id, "logs")
@@ -136,9 +197,18 @@ class Logs(commands.Cog):
         guild = self.bot.get_guild(payload.guild_id or 0)
         if guild is None or await self._ignored(guild, payload.channel_id):
             return
+        total = len(payload.message_ids)
         embed = discord.Embed(title="🧹 Suppression groupée",
-                              description=f"**{len(payload.message_ids)}** messages supprimés dans <#{payload.channel_id}>.")
-        await self.send(guild, "messages", embed)
+                              description=f"**{total}** messages supprimés dans <#{payload.channel_id}>.")
+        file = None
+        conf = await self.bot.conf(guild.id, "logs")
+        cached = list(payload.cached_messages or [])
+        if conf.bulk_delete_file and cached:
+            channel = guild.get_channel_or_thread(payload.channel_id)
+            text = bulk_transcript(cached, getattr(channel, "name", str(payload.channel_id)), total)
+            file = discord.File(io.BytesIO(text.encode("utf-8")), filename=f"suppression-{payload.channel_id}.txt")
+            embed.add_field(name="Contenu", value=f"{len(cached)}/{total} message(s) dans le fichier joint")
+        await self.send(guild, "messages", embed, file=file)
 
     @commands.Cog.listener()
     async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
@@ -178,9 +248,8 @@ class Logs(commands.Cog):
             label = {A.overwrite_create: "ajoutées", A.overwrite_update: "modifiées", A.overwrite_delete: "retirées"}[act]
             embed = discord.Embed(title=f"🔐 Permissions de salon {label}",
                                   description=f"Salon : {tname}\nPour : {getattr(subject, 'mention', getattr(subject, 'name', subject))}\n{by}")
-            allow = getattr(entry.after, "allow", None)
-            if allow is not None:
-                embed.add_field(name="Autorisées", value=fmt_perms([k for k, v in allow if v])[:1000])
+            for name, value in overwrite_fields(entry.before, entry.after):
+                embed.add_field(name=name, value=value)
             await self.send(guild, "permissions", embed)
         elif act == A.role_create:
             await self.send(guild, "permissions", discord.Embed(title="➕ Rôle créé", description=f"{tname} {by}"))

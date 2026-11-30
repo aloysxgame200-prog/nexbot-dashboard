@@ -13,6 +13,7 @@ JOB_KINDS = {
     "post_ticket_panel",  # poster le panneau des tickets
     "test_automation",    # exécuter une automatisation en mode test
     "refresh_guild",      # resynchroniser les infos du serveur
+    "unlock_channel",     # rouvrir un salon verrouillé par /lockdown
 }
 MAX_PENDING_PER_GUILD = 10
 
