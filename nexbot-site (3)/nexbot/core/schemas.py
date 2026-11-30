@@ -240,6 +240,9 @@ _log_fields: dict[str, Any] = {
     "retention_days": (int, F(30, "Conservation des données en base (jours)", free_max=30, section="Général",
                               help="30 jours en gratuit, jusqu'à 365 en Premium.", ge=1, le=365)),
     "ignored_channel_ids": (list[str], F([], "Salons ignorés (logs de messages)", ui="channels", section="Général")),
+    "bulk_delete_file": (bool, F(True, "Joindre le contenu des suppressions groupées (fichier .txt)", section="Général",
+                                 help="Lors d'un /clear ou d'une suppression en masse, Nexbot joint au log un fichier "
+                                      "avec les messages qu'il avait en mémoire (auteur, date, texte, pièces jointes).")),
     "show_avatars": (bool, F(True, "Afficher l'avatar des membres", premium=True, section="Apparence (Premium)")),
 }
 for _key, _label in LOG_CATEGORIES:

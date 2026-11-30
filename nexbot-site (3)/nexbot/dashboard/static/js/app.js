@@ -882,6 +882,24 @@
       role_delete: "Suppressions de rôles", role_create: "Créations de rôles", mass_ban: "Bannissements en masse", webhook_create: "Webhooks", dangerous_permission: "Permission dangereuse", mention_raid: "Spam de mentions", spam: "Spam", quarantine: "Mise en quarantaine" };
     const SEV = { low: "off", medium: "warn", high: "danger", critical: "danger" };
     const page = h("div", {}, head("Incidents de sécurité", "Détections de l'anti-raid et de l'anti-nuke. Marquez-les comme résolus après vérification (faux positifs compris)."));
+    // Salons verrouillés par /lockdown : rouvrables d'un clic, avec leurs permissions d'avant
+    const locks = await api("GET", `${BASE}/locks`);
+    if (locks.items.length) {
+      const chanName = Object.fromEntries(channelOptions([0, 2, 5, 13, 15]).map((c) => [c.id, "#" + c.name]));
+      const lockCard = h("div", { class: "card stack" }, h("h3", { text: `🔒 Salons verrouillés par Nexbot (${locks.items.length})` }),
+        h("div", { class: "small muted", text: "Déverrouiller rend à @everyone les permissions qu'il avait avant /lockdown. Les salons fermés à la main n'apparaissent pas ici." }));
+      for (const l of locks.items) {
+        const out = h("div", { class: "small muted" });
+        lockCard.append(h("div", { class: "auto-item" },
+          h("div", { class: "desc" }, h("b", { text: chanName[l.channel_id] || `Salon ${l.channel_id}` }),
+            h("div", { class: "small muted", text: `${fmtDate(l.created_at)} · par ${l.locked_by}${l.reason ? " · " + l.reason : ""}` }), out),
+          h("button", { class: "btn sm", type: "button", text: "Déverrouiller", onclick: async (ev) => {
+            ev.target.disabled = true;
+            try { const r = await api("POST", `${BASE}/locks/${l.channel_id}/unlock`); const j = await followJob(r.job_id, out); if (j && j.status === "done") route("incidents", false); else ev.target.disabled = false; }
+            catch (e) { toast(e.message, "error"); ev.target.disabled = false; } } })));
+      }
+      page.append(lockCard);
+    }
     const card = h("div", { class: "card" });
     if (!d.items.length) card.append(h("div", { class: "empty", text: "Aucun incident. 🎉" }));
     for (const i of d.items) {

@@ -10,6 +10,7 @@ from sqlalchemy import func, select
 
 from ...core import automations as auto_mod
 from ...core import billing, jobs
+from ...core import locks as locks_mod
 from ...core import premium as premium_mod
 from ...core import sanctions as sanctions_mod
 from ...core import settings_store
@@ -253,6 +254,31 @@ async def resolve_incident(request: Request, guild_id: int, incident_id: int):
         inc.resolved, inc.resolved_by = True, ctx.user.id
         _audit(db, ctx, "incident.resolve", {"id": incident_id})
     return {"ok": True}
+
+
+# ------------------------------------------------------------------ salons verrouillés par /lockdown
+@router.get("/guilds/{guild_id}/locks")
+async def list_locks(request: Request, guild_id: int):
+    await auth.require_guild(request, guild_id)
+    with session_scope() as db:
+        rows = locks_mod.list_for_guild(db, guild_id)
+    return {"items": [{"channel_id": str(r["channel_id"]), "locked_by": str(r["locked_by"]), "reason": r["reason"],
+                       "created_at": _iso(r["created_at"])} for r in rows]}
+
+
+@router.post("/guilds/{guild_id}/locks/{channel_id}/unlock")
+async def unlock_channel(request: Request, guild_id: int, channel_id: int):
+    ctx = await auth.require_guild(request, guild_id, mutate=True)
+    ratelimit.hit(f"job:{guild_id}", 10, 60)
+    with session_scope() as db:
+        if locks_mod.get(db, guild_id, channel_id) is None:
+            raise HTTPException(404, "Ce salon n'est pas verrouillé par Nexbot")
+        try:
+            job = jobs.enqueue(db, guild_id, "unlock_channel", {"channel_id": str(channel_id)}, ctx.user.id)
+        except jobs.JobError as e:
+            raise HTTPException(429, str(e))
+        _audit(db, ctx, "channel.unlock", {"channel_id": str(channel_id)})
+        return {"ok": True, "job_id": job.id}
 
 
 # ------------------------------------------------------------------ tickets / suggestions / signalements

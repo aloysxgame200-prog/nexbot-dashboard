@@ -25,6 +25,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from sqlalchemy import func, select
 
+from ...core import locks as locks_mod
 from ...core.db import session_scope
 from ...core.models import SecurityIncident, utcnow
 from .. import utils
@@ -57,6 +58,7 @@ REQUIRED_PERMS = {"view_audit_log": "Voir les logs du serveur", "ban_members": "
                   "manage_channels": "Gérer les salons", "manage_guild": "Gérer le serveur",
                   "moderate_members": "Exclure temporairement", "manage_messages": "Gérer les messages",
                   "manage_webhooks": "Gérer les webhooks"}
+ACTION_MAX = SecurityIncident.__table__.c.action_taken.type.length  # 200 caractères
 SEVERITY_COLORS = {"low": utils.INFO, "medium": utils.WARNING, "high": utils.DANGER, "critical": 0x8B0000}
 
 
@@ -76,7 +78,7 @@ class AntiRaid(commands.Cog):
         self.mentions = SlidingCounter(200)
         self.raids: dict[int, RaidState] = defaultdict(RaidState)
         self.deleted: dict[int, deque] = defaultdict(lambda: deque(maxlen=100))
-        self.locked: dict[int, bool | None] = {}  # salon -> valeur précédente de send_messages pour @everyone
+        bot.register_job("unlock_channel", self.job_unlock)
 
     async def cog_load(self) -> None:
         self.raid_watch.start()
@@ -98,6 +100,8 @@ class AntiRaid(commands.Cog):
     # ================================================================== incidents & alertes
     async def incident(self, guild: discord.Guild, kind: str, severity: str, actor_id: int | None,
                        details: dict[str, Any], action_taken: str, conf=None) -> int:
+        action_taken = utils.truncate(action_taken, ACTION_MAX)  # jamais plus long que la colonne
+
         def save():
             with session_scope() as db:
                 inc = SecurityIncident(guild_id=guild.id, kind=kind, severity=severity, actor_id=actor_id,
@@ -540,22 +544,82 @@ class AntiRaid(commands.Cog):
             await self.end_raid(guild, f"coupé par {interaction.user}")
             await utils.reply(interaction, utils.ok("Mode protection renforcée **désactivé**."), ephemeral=False)
 
-    async def _set_lock(self, channel: discord.TextChannel, lock: bool, reason: str) -> bool:
+    # ------------------------------------------------------------------ verrouillage des salons
+    def _db_locks(self, fn, *args):
+        def run():
+            with session_scope() as db:
+                return fn(db, *args)
+        return self.bot.db(run)
+
+    async def lock_channel(self, channel: discord.abc.GuildChannel, by_id: int, reason: str, note: str = "") -> bool:
+        """Ferme le salon à @everyone et retient les permissions d'avant. False si le salon était déjà fermé."""
         everyone = channel.guild.default_role
         overwrite = channel.overwrites_for(everyone)
-        if lock:
-            if overwrite.send_messages is False:
-                return False
-            self.locked[channel.id] = overwrite.send_messages
-            overwrite.send_messages = False
-            overwrite.send_messages_in_threads = False
-            overwrite.add_reactions = False
-        else:
-            overwrite.send_messages = self.locked.pop(channel.id, None)
-            overwrite.send_messages_in_threads = None
-            overwrite.add_reactions = None
+        if overwrite.send_messages is False:
+            return False
+        previous = {p: getattr(overwrite, p) for p in locks_mod.LOCKED_PERMS}
+        for perm in locks_mod.LOCKED_PERMS:
+            setattr(overwrite, perm, False)
         await channel.set_permissions(everyone, overwrite=overwrite, reason=reason)
+        await self._db_locks(locks_mod.remember, channel.guild.id, channel.id, previous, by_id, note)
         return True
+
+    async def unlock_channel(self, channel: discord.abc.GuildChannel, reason: str, *, only_nexbot: bool) -> bool:
+        """Rouvre un salon en rendant les permissions d'avant le verrouillage.
+
+        only_nexbot=True : ne touche qu'aux salons verrouillés par Nexbot (cas de « tout le serveur »).
+        Sinon (salon choisi explicitement) : un salon fermé à la main est rouvert en remettant « non défini ».
+        """
+        guild = channel.guild
+        everyone = guild.default_role
+        overwrite = channel.overwrites_for(everyone)
+        previous = await self._db_locks(locks_mod.get, guild.id, channel.id)
+        if previous is None:
+            if only_nexbot or overwrite.send_messages is not False:
+                return False
+            previous = {p: None for p in locks_mod.LOCKED_PERMS}
+        for perm in locks_mod.LOCKED_PERMS:
+            setattr(overwrite, perm, previous[perm])
+        await channel.set_permissions(everyone, overwrite=overwrite, reason=reason)
+        await self._db_locks(locks_mod.forget, guild.id, channel.id)
+        return True
+
+    async def unlock_all(self, guild: discord.Guild, reason: str) -> tuple[int, int, int]:
+        """Rouvre uniquement les salons verrouillés par Nexbot. Renvoie (rouverts, sans permission, verrous connus)."""
+        records = await self._db_locks(locks_mod.list_for_guild, guild.id)
+        done = blocked = 0
+        for rec in records:
+            channel = guild.get_channel(rec["channel_id"])
+            if channel is None:  # salon supprimé entre-temps : on oublie simplement le verrou
+                await self._db_locks(locks_mod.forget, guild.id, rec["channel_id"])
+                continue
+            if not channel.permissions_for(guild.me).manage_channels:
+                blocked += 1
+                continue
+            try:
+                done += await self.unlock_channel(channel, reason, only_nexbot=True)
+            except discord.HTTPException:
+                blocked += 1
+        return done, blocked, len(records)
+
+    async def job_unlock(self, ctx: dict) -> tuple[bool, str]:
+        """Action « Déverrouiller » du Dashboard."""
+        guild: discord.Guild = ctx["guild"]
+        channel_id = utils.snowflake(ctx["payload"].get("channel_id"))
+        if not channel_id:
+            return False, "Salon invalide."
+        if await self._db_locks(locks_mod.get, guild.id, channel_id) is None:
+            return False, "Ce salon n'est plus verrouillé par Nexbot."
+        channel = guild.get_channel(channel_id)
+        if channel is None:
+            await self._db_locks(locks_mod.forget, guild.id, channel_id)
+            return True, "Salon introuvable (supprimé ?) : il a été retiré de la liste."
+        if not channel.permissions_for(guild.me).manage_channels:
+            return False, "Il me manque la permission « Gérer les salons » dans ce salon."
+        await self.unlock_channel(channel, "Nexbot unlock depuis le Dashboard", only_nexbot=True)
+        await self.bot.send_log(guild, "antiraid", discord.Embed(
+            title="🔓 Déverrouillage", description=f"{channel.mention} depuis le Dashboard par <@{ctx['user_id']}>"))
+        return True, f"#{channel.name} déverrouillé."
 
     @app_commands.command(name="lockdown", description="Verrouiller un salon ou tout le serveur")
     @app_commands.describe(channel="Salon (par défaut : celui-ci)", server="Verrouiller tous les salons textuels",
@@ -576,15 +640,21 @@ class AntiRaid(commands.Cog):
         for ch in targets:
             if isinstance(ch, discord.TextChannel) and ch.permissions_for(guild.me).manage_channels:
                 try:
-                    done += await self._set_lock(ch, True, text)
+                    done += await self.lock_channel(ch, interaction.user.id, text, reason)
                 except discord.HTTPException:
                     pass
-        await utils.reply(interaction, utils.warn_embed(f"🔒 {done} salon(s) verrouillé(s)." + (f"\nRaison : {reason}" if reason else "")),
-                          ephemeral=False)
-        await self.bot.send_log(guild, "antiraid", discord.Embed(title="🔒 Verrouillage",
-                                                                 description=f"{done} salon(s) par {interaction.user.mention}"))
+        msg = f"🔒 {done} salon(s) verrouillé(s)." + (f"\nRaison : {reason}" if reason else "")
+        if done == 0 and not server:
+            msg = "Ce salon est déjà fermé à @everyone (ou il me manque « Gérer les salons »)."
+        await utils.reply(interaction, utils.warn_embed(msg), ephemeral=False)
+        if done:
+            await self.bot.send_log(guild, "antiraid", discord.Embed(
+                title="🔒 Verrouillage", description=f"{done} salon(s) par {interaction.user.mention}"
+                                                    + (f"\nRaison : {reason}" if reason else "")))
 
     @app_commands.command(name="unlock", description="Déverrouiller un salon ou tout le serveur")
+    @app_commands.describe(channel="Salon (par défaut : celui-ci)",
+                           server="Rouvrir tous les salons verrouillés par Nexbot (pas ceux fermés à la main)")
     @app_commands.rename(channel="salon", server="tout_le_serveur")
     @app_commands.default_permissions(manage_channels=True)
     @app_commands.guild_only()
@@ -595,15 +665,32 @@ class AntiRaid(commands.Cog):
         guild = interaction.guild
         assert guild is not None
         await interaction.response.defer()
-        targets = guild.text_channels if server else [channel or interaction.channel]
-        done = 0
-        for ch in targets:
-            if isinstance(ch, discord.TextChannel) and ch.overwrites_for(guild.default_role).send_messages is False:
+        reason = f"Nexbot unlock par {interaction.user}"
+        if server:
+            done, blocked, known = await self.unlock_all(guild, reason)
+            if known == 0:
+                await utils.reply(interaction, utils.warn_embed(
+                    "Aucun salon verrouillé par Nexbot sur ce serveur. Les salons fermés à la main (annonces, "
+                    "règles…) ne sont jamais rouverts par `tout_le_serveur` : pour un salon précis, utilisez "
+                    "`/unlock salon:#salon`."), ephemeral=False)
+                return
+            msg = f"🔓 {done} salon(s) déverrouillé(s), avec leurs permissions d'avant le verrouillage."
+            if blocked:
+                msg += f"\n⚠️ {blocked} salon(s) non rouvert(s) : il me manque « Gérer les salons »."
+        else:
+            target = channel or interaction.channel
+            done = 0
+            if isinstance(target, discord.TextChannel) and target.permissions_for(guild.me).manage_channels:
                 try:
-                    done += await self._set_lock(ch, False, f"Nexbot unlock par {interaction.user}")
+                    done = int(await self.unlock_channel(target, reason, only_nexbot=False))
                 except discord.HTTPException:
                     pass
-        await utils.reply(interaction, utils.ok(f"🔓 {done} salon(s) déverrouillé(s)."), ephemeral=False)
+            msg = (f"🔓 {target.mention} déverrouillé." if done  # type: ignore[union-attr]
+                   else "Ce salon n'est pas verrouillé (ou il me manque « Gérer les salons »).")
+        await utils.reply(interaction, (utils.ok if done else utils.warn_embed)(msg), ephemeral=False)
+        if done:
+            await self.bot.send_log(guild, "antiraid", discord.Embed(
+                title="🔓 Déverrouillage", description=f"{done} salon(s) par {interaction.user.mention}"))
 
     @app_commands.command(name="quarantine", description="Isoler un membre suspect (rôles retirés, conservés pour plus tard)")
     @app_commands.rename(member="membre", reason="raison")

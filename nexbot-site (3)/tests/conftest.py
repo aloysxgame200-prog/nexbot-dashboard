@@ -141,7 +141,8 @@ def clean_guild_data():
         with session_scope() as db:
             for t in (models.GuildSettings, models.Subscription, models.Automation, models.BotJob, models.Sanction,
                       models.ScheduledMessage, models.StripeEvent, models.ModNote, models.DailyStat,
-                      models.ActiveUser, models.CommandUsage, models.GlobalBlacklist, models.SecurityIncident):
+                      models.ActiveUser, models.CommandUsage, models.GlobalBlacklist, models.SecurityIncident,
+                      models.ChannelLock):
                 db.execute(delete(t))
     _clean()
     yield
