@@ -7,7 +7,10 @@ import unicodedata
 from collections import defaultdict, deque
 from dataclasses import dataclass
 
-INVITE_RE = re.compile(r"(?:discord(?:app)?\.com/invite|discord\.gg|dsc\.gg|discord\.me)/[\w-]+", re.IGNORECASE)
+INVITE_RE = re.compile(r"(discord(?:app)?\.com/invite|discord\.gg|dsc\.gg|discord\.me)/([\w-]+)", re.IGNORECASE)
+# Seuls ces hôtes donnent un vrai code d'invitation Discord, vérifiable auprès de Discord.
+# dsc.gg et discord.me sont des redirections tierces : leur destination ne peut pas être vérifiée.
+_OFFICIAL_INVITE_HOSTS = {"discord.gg", "discord.com/invite", "discordapp.com/invite"}
 URL_RE = re.compile(r"https?://([^\s/<>\"']+)", re.IGNORECASE)
 CUSTOM_EMOJI_RE = re.compile(r"<a?:\w{2,32}:\d{15,21}>")
 _LEET = str.maketrans({"0": "o", "1": "i", "3": "e", "4": "a", "5": "s", "7": "t", "@": "a", "$": "s", "€": "e"})
@@ -79,15 +82,30 @@ def count_emojis(text: str) -> int:
     return count + (flags + 1) // 2
 
 
+def find_invites(text: str) -> list[str | None]:
+    """Invitations trouvées dans un texte : le code pour une invitation Discord officielle, None sinon."""
+    return [code if host.lower() in _OFFICIAL_INVITE_HOSTS else None for host, code in INVITE_RE.findall(text)]
+
+
+def invites_blocked(text: str, own_codes: frozenset[str] | set[str] = frozenset()) -> bool:
+    """Vrai si le texte contient au moins une invitation qui n'est pas vers ce serveur."""
+    return any(code is None or code not in own_codes for code in find_invites(text))
+
+
 @dataclass
 class Verdict:
     rule: str
     reason: str
 
 
-def check_content(content: str, conf, mention_count: int) -> Verdict | None:
-    """Règles qui ne dépendent que du message (pas de l'historique)."""
-    if conf.filter_invites and INVITE_RE.search(content):
+def check_content(content: str, conf, mention_count: int,
+                  own_invite_codes: frozenset[str] | set[str] = frozenset()) -> Verdict | None:
+    """Règles qui ne dépendent que du message (pas de l'historique).
+
+    `own_invite_codes` : codes d'invitation dont Discord a confirmé qu'ils mènent à CE serveur (tolérés si l'option
+    « Autoriser les invitations vers ce serveur » est active).
+    """
+    if conf.filter_invites and invites_blocked(content, own_invite_codes):
         return Verdict("invite", "Invitation Discord non autorisée")
     if conf.filter_links:
         for domain in URL_RE.findall(content):

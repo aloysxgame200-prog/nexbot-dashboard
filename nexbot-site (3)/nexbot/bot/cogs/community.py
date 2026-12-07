@@ -122,7 +122,9 @@ class Community(commands.Cog):
             return None
         if any(str(r.id) in conf.exempt_role_ids for r in member.roles):
             return None
-        return check_content(content, conf, 0)
+        automod = self.bot.get_cog("AutoMod")
+        own = await automod.own_invite_codes(member.guild, content, conf) if automod is not None else frozenset()  # type: ignore[attr-defined]
+        return check_content(content, conf, 0, own)
 
     def _cooldown_left(self, guild_id: int, user_id: int) -> int:
         last = self._suggest_cooldown.get((guild_id, user_id))

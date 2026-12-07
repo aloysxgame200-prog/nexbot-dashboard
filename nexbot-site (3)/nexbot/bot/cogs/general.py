@@ -22,6 +22,18 @@ HELP_SECTIONS = [
 ]
 
 
+VERIFICATION_LABELS = {"none": "Aucune", "low": "Faible (e-mail vérifié)",
+                       "medium": "Moyenne (compte de plus de 5 min)",
+                       "high": "Élevée (membre depuis plus de 10 min)",
+                       "highest": "Maximale (téléphone vérifié)"}
+
+
+def verification_label(level) -> str:
+    """Niveau de vérification du serveur en français (Discord le donne en anglais : « high »…)."""
+    key = str(getattr(level, "name", level))
+    return VERIFICATION_LABELS.get(key, key.replace("_", " "))
+
+
 def link_view(*buttons: tuple[str, str]) -> discord.ui.View:
     view = discord.ui.View()
     for label, url in buttons:
@@ -117,7 +129,7 @@ class General(commands.Cog):
         embed.add_field(name="Salons", value=f"{len(g.text_channels)} textuels · {len(g.voice_channels)} vocaux")
         embed.add_field(name="Rôles", value=str(len(g.roles) - 1))
         embed.add_field(name="Boosts", value=f"{g.premium_subscription_count} (niveau {g.premium_tier})")
-        embed.add_field(name="Vérification", value=str(g.verification_level).replace("_", " "))
+        embed.add_field(name="Vérification", value=verification_label(g.verification_level))
         embed.set_footer(text=f"ID : {g.id}")
         await interaction.response.send_message(embed=embed)
 

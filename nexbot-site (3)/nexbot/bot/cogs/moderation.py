@@ -57,6 +57,49 @@ def slowmode_text(seconds: int) -> str:
     return f"Mode lent : un message toutes les {utils.fmt_duration(timedelta(seconds=seconds))} par membre."
 
 
+CLEAR_MAX_AGE = timedelta(days=14)
+
+
+class clear_filter:  # noqa: N801 — utilisé comme une fonction de tri par channel.purge
+    """Choisit les messages effacés par /clear et compte ceux qui sont laissés de côté.
+
+    Les messages de plus de 14 jours sont ignorés : Discord ne permet pas de les effacer en groupe, discord.py les
+    effaçait alors un par un (lent), et chacun produisait son propre log « Message supprimé » (rafale de logs).
+    """
+
+    def __init__(self, member_id: int | None = None, contains: str | None = None, bots: bool = False,
+                 now=None) -> None:
+        self.member_id, self.needle, self.bots = member_id, (contains or "").lower(), bots
+        self.cutoff = (now or discord.utils.utcnow()) - CLEAR_MAX_AGE + timedelta(minutes=1)  # petite marge
+        self.skipped_old = 0
+        self.skipped_pinned = 0
+
+    def __call__(self, m: discord.Message) -> bool:
+        if self.member_id and m.author.id != self.member_id:
+            return False
+        if self.bots and not m.author.bot:
+            return False
+        if self.needle and self.needle not in (m.content or "").lower():
+            return False
+        if m.pinned:
+            self.skipped_pinned += 1
+            return False
+        if m.created_at < self.cutoff:
+            self.skipped_old += 1
+            return False
+        return True
+
+
+def clear_summary(deleted: int, old: int, pinned: int) -> str:
+    """Message de confirmation de /clear, avec ce qui a été laissé de côté et pourquoi."""
+    text = f"{deleted} message(s) supprimé(s)."
+    if old:
+        text += f"\n{old} message(s) de plus de 14 jours laissé(s) : Discord ne permet pas de les effacer en groupe."
+    if pinned:
+        text += f"\n{pinned} message(s) épinglé(s) conservé(s)."
+    return text
+
+
 class Moderation(commands.Cog):
     def __init__(self, bot: Nexbot) -> None:
         self.bot = bot
@@ -169,6 +212,10 @@ class Moderation(commands.Cog):
             raise ModerationError("Utilisateur introuvable" + (" ou non banni." if kind == "unban" else "."))
         if kind == "untimeout":
             await self._close_active(guild.id, target.id, "timeout")
+        if kind in {"ban", "tempban"}:
+            # Un nouveau bannissement remplace le ban temporaire précédent : sans ça, un ban définitif donné
+            # pendant un ban temporaire était levé automatiquement à la fin de l'ancien ban temporaire.
+            await self._close_active(guild.id, target.id, "tempban", exclude=case_id)
         if kind in {"warn", "timeout"}:
             dm_sent = await self._notify(guild, target, kind, reason, duration, moderator, case_id)
         await self._log(guild, kind, target, moderator, reason, duration, case_id, automatic)
@@ -182,12 +229,18 @@ class Moderation(commands.Cog):
                 await self._escalate(guild, member, count)
         return case_id, dm_sent
 
-    async def _close_active(self, guild_id: int, user_id: int, kind: str) -> int:
-        """Marque comme terminées les sanctions actives d'un type (ex. timeout levé à la main). Renvoie leur nombre."""
+    async def _close_active(self, guild_id: int, user_id: int, kind: str, exclude: int | None = None) -> int:
+        """Marque comme terminées les sanctions actives d'un type (ex. timeout levé à la main). Renvoie leur nombre.
+
+        `exclude` : numéro d'une sanction à laisser active (celle qu'on vient de créer).
+        """
         def close():
             with session_scope() as db:
-                rows = db.scalars(select(Sanction).where(Sanction.guild_id == guild_id, Sanction.user_id == user_id,
-                                                         Sanction.type == kind, Sanction.active.is_(True))).all()
+                q = select(Sanction).where(Sanction.guild_id == guild_id, Sanction.user_id == user_id,
+                                           Sanction.type == kind, Sanction.active.is_(True))
+                if exclude is not None:
+                    q = q.where(Sanction.id != exclude)
+                rows = db.scalars(q).all()
                 for row in rows:
                     row.active = False
                 return len(rows)
@@ -252,6 +305,16 @@ class Moderation(commands.Cog):
                         row.active = False
             await self.bot.db(close)
 
+    @commands.Cog.listener()
+    async def on_member_unban(self, guild: discord.Guild, user: discord.User) -> None:
+        """Débannissement fait ailleurs (menu de Discord, autre bot) : le ban temporaire en cours est terminé.
+
+        Sans ça, si la personne était rebannie plus tard, l'ancien ban temporaire la débannissait à sa date de fin.
+        """
+        closed = await self._close_active(guild.id, user.id, "tempban")
+        if closed:
+            log.info("Ban temporaire clos après débannissement de %s sur %s", user.id, guild.id)
+
     @expire_sanctions.before_loop
     async def _before(self) -> None:
         await self.bot.wait_until_ready()
@@ -310,14 +373,27 @@ class Moderation(commands.Cog):
             await utils.reply(interaction, utils.err("Durée invalide. Exemples : `30m`, `12h`, `7j`, `2w`."))
             return
         await interaction.response.defer()
+        previous = await self.active_case_ids(interaction.guild_id, target.id, "tempban")  # type: ignore[arg-type]
         try:
             case_id, dm = await self.sanction(interaction.guild, target, interaction.user, "tempban" if delta else "ban",  # type: ignore[arg-type]
                                               reason, delta, delete_days=delete_days)
         except ModerationError as exc:
             await utils.reply(interaction, utils.err(str(exc)))
             return
-        await self._done(interaction, "tempban" if delta else "ban", target, case_id, dm,
-                         f" ({utils.fmt_duration(delta)})" if delta else "")
+        extra = f" ({utils.fmt_duration(delta)})" if delta else ""
+        if previous:
+            extra += ("\n♻️ Remplace le bannissement temporaire " + ", ".join(f"n°{p}" for p in previous) +
+                      (" : il ne sera plus levé automatiquement." if not delta else "."))
+        await self._done(interaction, "tempban" if delta else "ban", target, case_id, dm, extra)
+
+    async def active_case_ids(self, guild_id: int, user_id: int, kind: str) -> list[int]:
+        """Numéros des sanctions encore actives d'un type pour un utilisateur de ce serveur."""
+        def load():
+            with session_scope() as db:
+                return list(db.scalars(select(Sanction.id).where(
+                    Sanction.guild_id == guild_id, Sanction.user_id == user_id, Sanction.type == kind,
+                    Sanction.active.is_(True)).order_by(Sanction.id)))
+        return await self.bot.db(load)
 
     @app_commands.command(name="unban", description="Débannir un utilisateur")
     @app_commands.describe(user_id="Identifiant de l'utilisateur banni", reason="Raison")
@@ -576,19 +652,9 @@ class Moderation(commands.Cog):
             await utils.reply(interaction, utils.err("Il me manque la permission « Gérer les messages » ici."))
             return
         await interaction.response.defer(ephemeral=True)
-        needle = (contains or "").lower()
-
-        def check(m: discord.Message) -> bool:
-            if m.pinned:
-                return False
-            if member and m.author.id != member.id:
-                return False
-            if bots and not m.author.bot:
-                return False
-            return not needle or needle in m.content.lower()
+        check = clear_filter(member.id if member else None, contains, bots)
         deleted = await channel.purge(limit=amount, check=check, reason=f"/clear par {interaction.user}")
-        await utils.reply(interaction, utils.ok(f"{len(deleted)} message(s) supprimé(s). "
-                                                "Les messages de plus de 14 jours et épinglés sont ignorés."))
+        await utils.reply(interaction, utils.ok(clear_summary(len(deleted), check.skipped_old, check.skipped_pinned)))
         await self.bot.send_log(interaction.guild, "moderation", discord.Embed(  # type: ignore[arg-type]
             title="🧹 /clear", description=f"{len(deleted)} messages dans {channel.mention} par {interaction.user.mention}"))
 

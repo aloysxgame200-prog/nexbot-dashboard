@@ -122,6 +122,9 @@ class ModerationSettings(ModuleModel):
 
     automod_enabled: bool = F(True, "Filtre automatique actif", section="Filtres")
     filter_invites: bool = F(True, "Bloquer les invitations Discord", section="Filtres")
+    allow_own_invites: bool = F(True, "Autoriser les invitations vers ce serveur", section="Filtres",
+                                help="Les invitations discord.gg qui mènent à ce serveur restent permises "
+                                     "(Nexbot le vérifie auprès de Discord). Les autres serveurs restent bloqués.")
     filter_links: bool = F(False, "Bloquer les liens", section="Filtres")
     allowed_domains: list[str] = F(["youtube.com", "youtu.be", "tenor.com"], "Domaines autorisés", ui="words",
                                    section="Filtres", help="Un domaine par ligne.")
