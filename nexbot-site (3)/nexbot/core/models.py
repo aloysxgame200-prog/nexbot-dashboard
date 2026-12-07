@@ -129,10 +129,27 @@ class SecurityIncident(Base):
     severity: Mapped[str] = mapped_column(String(12), default="medium")  # low|medium|high|critical
     actor_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     details: Mapped[dict] = mapped_column(JSON, default=dict)
-    action_taken: Mapped[str] = mapped_column(String(40), default="alert")
+    # 200 caractères (40 avant la migration v4 : les réactions longues faisaient échouer l'enregistrement)
+    action_taken: Mapped[str] = mapped_column(String(200), default="alert")
     created_at: Mapped[datetime] = mapped_column(TZ, default=utcnow, index=True)
     resolved: Mapped[bool] = mapped_column(Boolean, default=False)
     resolved_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+
+
+class ChannelLock(Base):
+    """Salon verrouillé par /lockdown : permissions d'@everyone d'avant le verrouillage, pour les rendre à l'identique."""
+
+    __tablename__ = "channel_locks"
+    id: Mapped[int] = mapped_column(IdType, primary_key=True, autoincrement=True)
+    guild_id: Mapped[int] = mapped_column(BigInteger, index=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger, unique=True)
+    # None = « non défini » (hérité), True = autorisé, False = refusé
+    send_messages: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    send_messages_in_threads: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    add_reactions: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    locked_by: Mapped[int] = mapped_column(BigInteger)
+    reason: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = mapped_column(TZ, default=utcnow)
 
 
 class Ticket(Base):
@@ -146,6 +163,7 @@ class Ticket(Base):
     created_at: Mapped[datetime] = mapped_column(TZ, default=utcnow)
     closed_at: Mapped[datetime | None] = mapped_column(TZ, nullable=True)
     closed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    claimed_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)  # membre du staff en charge (v3)
 
 
 class Suggestion(Base):

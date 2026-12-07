@@ -9,10 +9,13 @@ import discord
 from discord.ext import commands, tasks
 
 from .. import utils
-from ..automod_logic import SpamDetector, check_content
+from ..automod_logic import INVITE_RE, SpamDetector, check_content, find_invites
 from ..client import Nexbot
 
 log = logging.getLogger("nexbot.automod")
+
+INVITE_CACHE_SECONDS = 3600     # un code vérifié n'est pas redemandé à Discord pendant 1 h
+MAX_INVITES_CHECKED = 5         # au-delà, les invitations d'un même message ne sont pas vérifiées (donc bloquées)
 
 
 class AutoMod(commands.Cog):
@@ -20,6 +23,7 @@ class AutoMod(commands.Cog):
         self.bot = bot
         self.spam = SpamDetector()
         self._notice_cooldown: dict[tuple[int, int], float] = {}
+        self._invite_cache: dict[str, tuple[int | None, float]] = {}   # code → (ID du serveur ou None, vérifié à)
 
     async def cog_load(self) -> None:
         self.prune.start()
@@ -34,6 +38,46 @@ class AutoMod(commands.Cog):
         self._notice_cooldown = {k: v for k, v in self._notice_cooldown.items() if now - v < 60}
         if len(self.spam.recent) > 20000:
             self.spam.recent.clear()
+        self._invite_cache = {k: v for k, v in self._invite_cache.items() if now - v[1] < INVITE_CACHE_SECONDS}
+
+    async def _invite_guild_id(self, code: str) -> tuple[bool, int | None]:
+        """Serveur visé par un code d'invitation. Renvoie (réponse connue, ID du serveur ou None)."""
+        now = time.monotonic()
+        cached = self._invite_cache.get(code)
+        if cached and now - cached[1] < INVITE_CACHE_SECONDS:
+            return True, cached[0]
+        if not self.bot.is_ready():
+            return False, None
+        try:
+            invite = await self.bot.fetch_invite(code, with_counts=False)
+            gid = invite.guild.id if invite.guild is not None else None
+        except discord.NotFound:
+            gid = None                      # invitation inexistante ou expirée
+        except Exception as exc:  # noqa: BLE001 — Discord indisponible : on bloque par prudence, sans mémoriser
+            log.info("Vérification de l'invitation %s impossible : %s", code, exc)
+            return False, None
+        if len(self._invite_cache) > 5000:
+            self._invite_cache.clear()
+        self._invite_cache[code] = (gid, now)
+        return True, gid
+
+    async def own_invite_codes(self, guild: discord.Guild, content: str, conf) -> frozenset[str]:
+        """Codes d'invitation du texte qui mènent à CE serveur (vide si l'option est coupée)."""
+        if not (conf.filter_invites and getattr(conf, "allow_own_invites", False)) or not INVITE_RE.search(content):
+            return frozenset()
+        codes = [c for c in dict.fromkeys(find_invites(content)) if c]
+        if len(codes) > MAX_INVITES_CHECKED:
+            return frozenset()
+        vanity = (getattr(guild, "vanity_url_code", None) or "").lower()
+        own = set()
+        for code in codes:
+            if vanity and code.lower() == vanity:
+                own.add(code)
+                continue
+            known, gid = await self._invite_guild_id(code)
+            if known and gid == guild.id:
+                own.add(code)
+        return frozenset(own)
 
     @staticmethod
     def _exempt(message: discord.Message, conf) -> bool:
@@ -59,11 +103,32 @@ class AutoMod(commands.Cog):
         if not (conf.enabled and conf.automod_enabled) or self._exempt(message, conf):
             return
         mentions = len(message.raw_mentions) + len(message.raw_role_mentions) + (5 if message.mention_everyone else 0)
-        verdict = check_content(message.content, conf, mentions) or \
+        own = await self.own_invite_codes(message.guild, message.content, conf)
+        verdict = check_content(message.content, conf, mentions, own) or \
             self.spam.check(message.guild.id, message.author.id, message.content, conf)
         if verdict is None:
             return
         await self._punish(message, conf, verdict.reason, verdict.rule)
+
+    @commands.Cog.listener()
+    async def on_message_edit(self, before: discord.Message, after: discord.Message) -> None:
+        """Contournement classique : envoyer un message propre puis le modifier. On revérifie le nouveau texte.
+
+        Seules les règles de contenu s'appliquent (invitations, liens, mots interdits, majuscules) :
+        une modification ne renvoie pas de notification, donc les mentions et le spam ne sont pas recomptés.
+        """
+        if after.author.bot or after.guild is None or after.webhook_id or before.content == after.content:
+            return
+        if not self.bot.globally_enabled("automod"):
+            return
+        conf = await self.bot.conf(after.guild.id, "moderation")
+        if not (conf.enabled and conf.automod_enabled and conf.filter_edits) or self._exempt(after, conf):
+            return
+        own = await self.own_invite_codes(after.guild, after.content, conf)
+        verdict = check_content(after.content, conf, 0, own)
+        if verdict is None:
+            return
+        await self._punish(after, conf, f"{verdict.reason} (message modifié)", verdict.rule)
 
     async def _punish(self, message: discord.Message, conf, reason: str, rule: str) -> None:
         guild = message.guild

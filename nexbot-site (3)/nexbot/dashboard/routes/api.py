@@ -10,14 +10,16 @@ from sqlalchemy import func, select
 
 from ...core import automations as auto_mod
 from ...core import billing, jobs
+from ...core import locks as locks_mod
 from ...core import premium as premium_mod
+from ...core import sanctions as sanctions_mod
 from ...core import settings_store
 from ...core.config import get_settings
 from ...core.db import session_scope
 from ...core.embeds import VARIABLES, MessageModel, TemplateError
 from ...core.models import (Automation, DashboardAudit, ModNote, Report, Sanction, ScheduledMessage,
                             SecurityIncident, Suggestion, Ticket, utcnow)
-from ...core.schemas import MODULES, STAT_METRICS, describe_module
+from ...core.schemas import LOG_CATEGORIES, MODULES, STAT_METRICS, describe_module
 from ...core.security import is_owner
 from .. import auth, discord_api, ratelimit
 
@@ -78,9 +80,7 @@ async def overview(request: Request, guild_id: int, days: int = 7):
         for key in ("moderation", "antiraid", "welcome", "autoroles", "tickets", "suggestions", "reports"):
             enabled[key] = bool(getattr(settings_store.effective(db, guild_id, key, ctx.premium), "enabled", False))
         logs = settings_store.effective(db, guild_id, "logs", ctx.premium)
-        enabled["logs"] = any(getattr(logs, f"{k}_enabled") for k in
-                              ("members", "messages", "moderation", "roles", "channels", "permissions",
-                               "antiraid", "security", "errors"))
+        enabled["logs"] = any(getattr(logs, f"{k}_enabled", False) for k, _ in LOG_CATEGORIES)
         series = jobs.series(db, guild_id, metrics, days)
         status = jobs.bot_status(db)
     return {"counts": counts, "modules": enabled, "stats": series, "days": days, "max_days": lim["stats_days"],
@@ -168,6 +168,25 @@ async def revoke_warn(request: Request, guild_id: int, sanction_id: int):
     return {"ok": True}
 
 
+@router.put("/guilds/{guild_id}/sanctions/{sanction_id}/reason")
+async def edit_sanction_reason(request: Request, guild_id: int, sanction_id: int, payload: dict = Body(...)):
+    ctx = await auth.require_guild(request, guild_id, mutate=True)
+    _mutate_limit(ctx)
+    reason = payload.get("reason")
+    if not isinstance(reason, str):
+        raise HTTPException(422, {"message": "Raison manquante", "errors": []})
+    with session_scope() as db:
+        try:
+            status, _, old = sanctions_mod.update_reason(db, guild_id, sanction_id, reason)
+        except sanctions_mod.ReasonError as e:
+            raise HTTPException(422, {"message": str(e), "errors": [{"field": "reason", "message": str(e)}]})
+        if status == "missing":
+            raise HTTPException(404, "Sanction introuvable")
+        if status == "ok":
+            _audit(db, ctx, "sanction.reason", {"id": sanction_id, "before": old[:200]})
+    return {"ok": True, "reason": reason.strip()}
+
+
 class NoteIn(BaseModel):
     user_id: str = Field(pattern=r"^\d{15,21}$")
     content: str = Field(min_length=1, max_length=1500)
@@ -197,6 +216,20 @@ async def add_note(request: Request, guild_id: int, payload: dict = Body(...)):
     return {"ok": True}
 
 
+@router.delete("/guilds/{guild_id}/notes/{note_id}")
+async def delete_note(request: Request, guild_id: int, note_id: int):
+    ctx = await auth.require_guild(request, guild_id, mutate=True)
+    _mutate_limit(ctx)
+    with session_scope() as db:
+        note = db.get(ModNote, note_id)
+        if note is None or note.guild_id != guild_id:
+            raise HTTPException(404, "Note introuvable")
+        uid = str(note.user_id)
+        db.delete(note)
+        _audit(db, ctx, "note.delete", {"id": note_id, "user_id": uid})
+    return {"ok": True}
+
+
 # ------------------------------------------------------------------ incidents de sécurité
 @router.get("/guilds/{guild_id}/incidents")
 async def list_incidents(request: Request, guild_id: int):
@@ -223,7 +256,37 @@ async def resolve_incident(request: Request, guild_id: int, incident_id: int):
     return {"ok": True}
 
 
+# ------------------------------------------------------------------ salons verrouillés par /lockdown
+@router.get("/guilds/{guild_id}/locks")
+async def list_locks(request: Request, guild_id: int):
+    await auth.require_guild(request, guild_id)
+    with session_scope() as db:
+        rows = locks_mod.list_for_guild(db, guild_id)
+    return {"items": [{"channel_id": str(r["channel_id"]), "locked_by": str(r["locked_by"]), "reason": r["reason"],
+                       "created_at": _iso(r["created_at"])} for r in rows]}
+
+
+@router.post("/guilds/{guild_id}/locks/{channel_id}/unlock")
+async def unlock_channel(request: Request, guild_id: int, channel_id: int):
+    ctx = await auth.require_guild(request, guild_id, mutate=True)
+    ratelimit.hit(f"job:{guild_id}", 10, 60)
+    with session_scope() as db:
+        if locks_mod.get(db, guild_id, channel_id) is None:
+            raise HTTPException(404, "Ce salon n'est pas verrouillé par Nexbot")
+        try:
+            job = jobs.enqueue(db, guild_id, "unlock_channel", {"channel_id": str(channel_id)}, ctx.user.id)
+        except jobs.JobError as e:
+            raise HTTPException(429, str(e))
+        _audit(db, ctx, "channel.unlock", {"channel_id": str(channel_id)})
+        return {"ok": True, "job_id": job.id}
+
+
 # ------------------------------------------------------------------ tickets / suggestions / signalements
+def _is_discord_id(column: str) -> bool:
+    """Colonnes contenant un identifiant Discord (64 bits) : envoyées en texte, sinon JavaScript les arrondit."""
+    return column.endswith("_id") or column.endswith("_by")
+
+
 @router.get("/guilds/{guild_id}/records/{kind}")
 async def list_records(request: Request, guild_id: int, kind: str, status: str = ""):
     await auth.require_guild(request, guild_id)
@@ -238,7 +301,7 @@ async def list_records(request: Request, guild_id: int, kind: str, status: str =
         items = []
         for r in rows:
             d = {c.name: getattr(r, c.name) for c in model.__table__.columns}
-            items.append({k: (str(v) if isinstance(v, int) and k.endswith("_id") and v else
+            items.append({k: (str(v) if isinstance(v, int) and _is_discord_id(k) and v else
                               _iso(v) if hasattr(v, "isoformat") else v) for k, v in d.items()})
     return {"items": items}
 
